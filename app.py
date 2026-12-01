@@ -16,6 +16,12 @@ ss = st.session_state
 
 
 # ---------------- state ----------------
+def reset_view():
+    ss.zoom = 1.0
+    ss.pan_x = 50
+    ss.pan_y = 50
+
+
 def reset_all():
     ss.cal = []
     ss.last_click = None
@@ -29,6 +35,9 @@ ss.setdefault("last_click", None)
 ss.setdefault("next_id", 2)
 ss.setdefault("datasets", [{"id": 1, "name": "Dataset 1", "points": []}])
 ss.setdefault("active_id", 1)
+ss.setdefault("zoom", 1.0)
+ss.setdefault("pan_x", 50)
+ss.setdefault("pan_y", 50)
 
 
 def get_active():
@@ -112,7 +121,8 @@ if uploaded is None:
 2. In the sidebar, choose linear or log for each axis and enter the real values of three reference points.
 3. Click those three points on the image: the origin, a point on the x-axis, then a point on the y-axis.
 4. Click the data points you want to extract. Use **Add dataset** for each extra line.
-5. Check the table next to the image, then click **Download CSV**.
+5. Use the **Zoom** slider above the image for more precise clicks.
+6. Check the table next to the image, then click **Download CSV**.
 """
     )
     st.stop()
@@ -122,6 +132,7 @@ image_id = f"{uploaded.name}-{uploaded.size}"
 if ss.get("image_id") != image_id:  # new image -> start fresh
     ss.image_id = image_id
     reset_all()
+    reset_view()
 
 # ---------------- sidebar ----------------
 with st.sidebar:
@@ -171,26 +182,53 @@ steps = [
 st.info(f"Step {min(len(cal) + 1, 4)}: {steps[len(cal)]}")
 st.caption("Calibration markers: red = origin, blue = x-axis point, green = y-axis point.")
 
-# Draw markers on a copy of the image
-marked = img.copy()
-draw = ImageDraw.Draw(marked)
-r = max(4, img.width // 150)
-for (px, py), color in zip(cal, ["red", "blue", "green"]):
-    draw.ellipse([px - r, py - r, px + r, py + r], fill=color)
-for ds in ss.datasets:
-    for px, py in ds["points"]:
-        draw.ellipse([px - r, py - r, px + r, py + r], fill=color_of(ds))
-
 left, right = st.columns([3, 2])
 
 with left:
-    click = streamlit_image_coordinates(marked, width=DISPLAY_WIDTH, key=f"plot-{image_id}")
+    # --- zoom controls ---
+    z1, z2, z3, z4 = st.columns([2, 2, 2, 1])
+    zoom = z1.slider("Zoom", 1.0, 8.0, step=0.5, key="zoom")
+    pan_x = z2.slider("View: left / right", 0, 100, key="pan_x", disabled=zoom == 1.0)
+    pan_y = z3.slider("View: up / down", 0, 100, key="pan_y", disabled=zoom == 1.0)
+    z4.button("Reset view", on_click=reset_view)
+
+    # Which part of the original image is visible
+    cw = max(1, int(img.width / zoom))
+    ch = max(1, int(img.height / zoom))
+    left_px = int((img.width - cw) * pan_x / 100)
+    top_px = int((img.height - ch) * pan_y / 100)
+
+    # Changing the view invalidates the previously reported click
+    view_sig = (zoom, pan_x, pan_y)
+    if ss.get("view_sig") != view_sig:
+        ss.view_sig = view_sig
+        ss.last_click = None
+
+    # Draw markers on the full image, then crop to the visible part
+    marked = img.copy()
+    draw = ImageDraw.Draw(marked)
+    r = max(3, round(img.width / 150 / zoom))  # markers keep the same size on screen
+    for (px, py), color in zip(cal, ["red", "blue", "green"]):
+        draw.ellipse([px - r, py - r, px + r, py + r], fill=color)
+    for ds in ss.datasets:
+        for px, py in ds["points"]:
+            draw.ellipse([px - r, py - r, px + r, py + r], fill=color_of(ds))
+
+    view = marked.crop((left_px, top_px, left_px + cw, top_px + ch))
+    view = view.resize(
+        (DISPLAY_WIDTH, max(1, round(DISPLAY_WIDTH * ch / cw))),
+        Image.Resampling.LANCZOS,
+    )
+    click = streamlit_image_coordinates(
+        view, width=DISPLAY_WIDTH, key=f"plot-{image_id}-{zoom}-{pan_x}-{pan_y}"
+    )
 
 # Handle a new click (ignore the same click being reported again)
 if click is not None and click != ss.last_click:
     ss.last_click = click
-    px = click["x"] * img.width / click["width"]
-    py = click["y"] * img.height / click["height"]
+    # Convert from the zoomed view back to the ORIGINAL image's pixels
+    px = left_px + click["x"] * cw / click["width"]
+    py = top_px + click["y"] * ch / click["height"]
     if len(cal) < 3:
         cal.append((px, py))
     else:
